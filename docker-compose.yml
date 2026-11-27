@@ -8,6 +8,8 @@ services:
     environment:
       # 容器内 SQLite 路径，落在命名卷上，重启/重建容器进度不丢
       DB_PATH: /data/gateway.db
+      # 后台旧轮回收线程的轮询间隔（秒）；默认 0.5，调大可降低空闲唤醒
+      RECLAIM_INTERVAL_S: "0.5"
     volumes:
       - gateway-data:/data
     restart: unless-stopped

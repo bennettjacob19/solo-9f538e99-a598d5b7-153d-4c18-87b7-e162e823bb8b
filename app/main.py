@@ -1,6 +1,15 @@
-"""网关固件 A/B 分区本地演练服务。
+"""网关固件 A/B 分区本地演练服务（多轮次 + 旧轮分批回收）。
 
-状态机：
+轮次（round）模型：
+- 每次 ``POST /api/admin/init`` 开启一个**新轮次**：旧轮置 ``sealed`` 封存，
+  新轮写入全新的 A/B 分区并默认从 A 启动；初始化不扫描、不删除任何旧轮的
+  会话/计划页/启动日志，也不等待回收完成。
+- 传写、确认、查询、启动日志全部按 ``current_round_id`` 过滤，只认本轮分区、
+  安装状态与日志；旧轮会话对业务接口不可见（返回 404）。
+- 旧轮由后台回收器（``app/reclaim.py``）分批逐条删除，每批合计访问不超过 128，
+  可暂停/继续/手动收一批；进度落 SQLite，进程重启后自动接续。
+
+单轮内启动状态机：
 
     init(A/B, confirmed=A)
         │
@@ -23,8 +32,10 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -32,20 +43,99 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
 
 from . import firmware as fw
+from . import reclaim as gc
 from .schemas import InitRequest, PlanRequest, RebootRequest, StepRequest
 from .storage import Store, get_meta, set_meta
 
 OPS_LOCK = threading.RLock()
 store = Store()
 
+
+# --------------------------------------------------------------------------- #
+# 后台回收管理器：单线程 daemon，状态全部在 SQLite，重启自动接续
+# --------------------------------------------------------------------------- #
+
+
+class ReclaimManager:
+    """周期性触发一批回收；暂停期间空转，不影响任何业务接口。"""
+
+    def __init__(self, db: Store, interval_s: float) -> None:
+        self.store = db
+        self.interval_s = max(0.05, interval_s)
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._loop, name="reclaim-worker", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def kick(self) -> None:
+        """有新封存轮或继续回收时唤醒工作线程（非阻塞）。"""
+        self._wake.set()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait(timeout=self.interval_s)
+            self._wake.clear()
+            if self._stop.is_set():
+                return
+            try:
+                batch = self._run_one()
+            except Exception as exc:  # noqa: BLE001 - 后台线程不能因异常退出
+                print(f"[reclaim] batch failed, will retry: {exc!r}")
+                continue
+            # 本批跑满且仍有待回收行：尽快接续下一批（让出 GIL/锁即可）
+            if (
+                batch
+                and batch.get("ran")
+                and not batch.get("paused")
+                and batch.get("pending_rows_after", 0) > 0
+            ):
+                if self._stop.wait(0.05):
+                    return
+                self._wake.set()
+
+    def _run_one(self) -> Optional[dict[str, Any]]:
+        with OPS_LOCK, self.store.tx() as conn:
+            if get_meta(conn, "initialized") != "1":
+                return None
+            return gc.run_batch(conn)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    interval = float(os.environ.get("RECLAIM_INTERVAL_S", "0.5"))
+    manager = ReclaimManager(store, interval_s=interval)
+    app.state.reclaim_manager = manager
+    manager.start()
+    try:
+        yield
+    finally:
+        manager.stop()
+
+
 app = FastAPI(
-    title="网关固件 A/B 分批传输与试启动回退演练",
-    version="1.0.0",
+    title="网关固件 A/B 分批传输与多轮次回收演练",
+    version="2.0.0",
+    lifespan=lifespan,
     description=(
         "慢链路固件升级本地模拟：SQLite 持久化分区/进度，每页 256B、最多 16 页；"
         "支持备用区同页沿用、raw / XOR+zlib 两种传输编码、两项上限组合受理、"
         "单步传写、断点续装、SHA-256 校验门、试启动确认与未确认回退。\n\n"
-        "交互入口：先 `POST /api/admin/init` 初始化 A/B（默认从 A 启动），"
+        "多轮次：`POST /api/admin/init` 随时开新轮，旧轮封存后由后台分批回收"
+        "（每批逐条访问合计 ≤128，可暂停/继续），业务只认当前轮。\n\n"
+        "交互入口：先 `POST /api/admin/init` 初始化（默认从 A 启动），"
         "可用 `GET /demo/plan-request` 生成可直接提交的目标镜像请求体。"
     ),
 )
@@ -55,34 +145,52 @@ app = FastAPI(
 # 工具函数
 # --------------------------------------------------------------------------- #
 
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def kick_reclaim() -> None:
+    """唤醒后台回收线程；若应用未走 lifespan（如部分测试装配）则安全跳过。"""
+    manager = getattr(app.state, "reclaim_manager", None)
+    if manager is not None:
+        manager.kick()
 
 
 def other_slot(slot: str) -> str:
     return "B" if slot == "A" else "A"
 
 
+def current_round_id(conn) -> Optional[int]:
+    raw = get_meta(conn, "current_round_id")
+    return int(raw) if raw not in (None, "") else None
+
+
 def boot_state(conn) -> dict[str, Any]:
     initialized = get_meta(conn, "initialized") == "1"
+    rid = current_round_id(conn) if initialized else None
     active_id = get_meta(conn, "active_session_id")
     active_status: Optional[str] = None
-    if active_id:
+    if active_id and rid is not None:
         row = conn.execute(
-            "SELECT status FROM sessions WHERE id=?", (active_id,)
+            "SELECT status FROM sessions WHERE id=? AND round_id=?",
+            (active_id, rid),
         ).fetchone()
         if row is None:
+            # 活动会话不属于当前轮（理论上不会发生）：清理悬空指针
             active_id = None
             set_meta(conn, "active_session_id", None)
         else:
             active_status = row["status"]
     return {
         "initialized": initialized,
+        "round_id": rid,
         "confirmed_slot": get_meta(conn, "confirmed_slot") if initialized else None,
         "boot_phase": get_meta(conn, "boot_phase", "normal") if initialized else None,
         "trial_slot": get_meta(conn, "trial_slot") or None,
         "active_session_id": active_id,
         "active_session_status": active_status,
+        "reclaim_paused": gc.is_paused(conn),
     }
 
 
@@ -97,7 +205,8 @@ def require_initialized(conn) -> None:
         )
 
 
-def load_session(conn, session_id: str) -> Any:
+def load_session(conn, session_id: str):
+    rid = current_round_id(conn)
     if session_id == "current":
         active_id = get_meta(conn, "active_session_id")
         if not active_id:
@@ -111,6 +220,18 @@ def load_session(conn, session_id: str) -> Any:
         raise HTTPException(
             status_code=404,
             detail={"code": "SESSION_NOT_FOUND", "session_id": session_id},
+        )
+    # 只认本轮：旧轮会话对业务接口不可见
+    if row["round_id"] != rid:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "SESSION_FROM_OTHER_ROUND",
+                "message": f"会话属于轮次 {row['round_id']}，当前轮次为 {rid}；"
+                "旧轮记录正在分批回收，业务只认本轮",
+                "session_id": session_id,
+                "current_round_id": rid,
+            },
         )
     return row
 
@@ -128,6 +249,7 @@ def session_detail(conn, row, *, include_bodies: bool = False) -> dict[str, Any]
     reused = sum(1 for p in pages if p["status"] == "reused")
     d = {
         "session_id": row["id"],
+        "round_id": row["round_id"],
         "status": row["status"],
         "target_slot": row["target_slot"],
         "base_slot": row["base_slot"],
@@ -186,7 +308,8 @@ def run_verification(conn, session_id: str) -> dict[str, Any]:
     """对整个目标分区做 SHA-256 校验并推进 verified/failed。"""
     s = conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
     part = conn.execute(
-        "SELECT data FROM partitions WHERE slot=?", (s["target_slot"],)
+        "SELECT data FROM partitions WHERE round_id=? AND slot=?",
+        (s["round_id"], s["target_slot"]),
     ).fetchone()
     actual = fw.sha256_hex(bytes(part["data"]))
     ok = actual == s["target_sha256"]
@@ -228,6 +351,7 @@ def run_verification(conn, session_id: str) -> dict[str, Any]:
 def add_boot_event(
     conn,
     *,
+    round_id: int,
     event_type: str,
     selected_slot: Optional[str],
     boot_role: Optional[str],
@@ -235,9 +359,10 @@ def add_boot_event(
     summary: Optional[dict],
 ) -> int:
     cur = conn.execute(
-        "INSERT INTO boot_events(at, event_type, selected_slot, boot_role, reason, summary_json)"
-        " VALUES(?,?,?,?,?,?)",
+        "INSERT INTO boot_events(round_id, at, event_type, selected_slot, boot_role,"
+        " reason, summary_json) VALUES(?,?,?,?,?,?,?)",
         (
+            round_id,
             now_iso(),
             event_type,
             selected_slot,
@@ -257,14 +382,17 @@ def add_boot_event(
 def root() -> dict:
     return {
         "service": "gateway-ab-drill",
+        "version": "2.0.0",
         "docs": "/docs",
         "workflow": [
-            "POST /api/admin/init",
+            "POST /api/admin/init （可反复调用：开新轮，旧轮封存后后台分批回收）",
             "POST /api/installs/plan",
             "POST /api/installs/{id}/step （可反复，支持重启进程后续装）",
             "POST /api/installs/{id}/verify （最后一步会自动校验）",
             "POST /api/boot/reboot （verified 后第一次重启=试启动）",
             "POST /api/boot/confirm （试启动后确认；不确认再次 reboot 即回退）",
+            "GET  /api/admin/reclaim/status （回收进度：实访问条数/待回收/暂停态）",
+            "POST /api/admin/reclaim/pause|resume|run-batch",
         ],
     }
 
@@ -276,13 +404,17 @@ def health() -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# 初始化与分区查询
+# 初始化（新轮次）与分区查询
 # --------------------------------------------------------------------------- #
 
 @app.post("/api/admin/init", tags=["partition"])
 def initialize(req: InitRequest) -> dict:
-    """初始化（或重置）A/B 两区镜像，默认确认 A 区为启动区。"""
-    # 先完整解析/校验，确保非法输入不会改动既有分区
+    """开启新一轮：封存旧轮并写入新 A/B，默认确认 A 区为启动区。
+
+    不扫描、不删除旧轮的 sessions/plan_pages/boot_events，不等待回收；
+    任何失败均随事务回滚，旧轮安装可原样继续。
+    """
+    # 先完整解析/校验，确保非法输入不会改动既有数据
     try:
         if req.image_a_hex or req.image_b_hex:
             if not (req.image_a_hex and req.image_b_hex):
@@ -300,18 +432,59 @@ def initialize(req: InitRequest) -> dict:
         ) from exc
 
     with OPS_LOCK, store.tx() as conn:
-        for table in ("plan_pages", "sessions", "boot_events", "partitions", "meta"):
-            conn.execute(f"DELETE FROM {table}")  # noqa: S608 (固定表名)
+        prev_rid = current_round_id(conn)
         ts = now_iso()
+        if prev_rid is None:
+            # 可能是从 v0 卷迁移来的轮次 1 占位行（sealed，或已被手动回收成
+            # reclaimed）：无论哪种终态都接管该编号并清空残留行
+            placeholder = conn.execute(
+                "SELECT round_id, status FROM rounds WHERE round_id=1"
+            ).fetchone()
+            if placeholder is not None:
+                new_rid = 1
+                conn.execute(
+                    "DELETE FROM plan_pages WHERE session_id IN"
+                    " (SELECT id FROM sessions WHERE round_id=1)"
+                )
+                conn.execute("DELETE FROM sessions WHERE round_id=1")
+                conn.execute("DELETE FROM boot_events WHERE round_id=1")
+                conn.execute("DELETE FROM partitions WHERE round_id=1")
+                conn.execute(
+                    "UPDATE rounds SET status='active', sealed_at=NULL,"
+                    " reclaimed_at=NULL, created_at=? WHERE round_id=1",
+                    (ts,),
+                )
+            else:
+                new_rid = 1
+                conn.execute(
+                    "INSERT INTO rounds(round_id, status, created_at)"
+                    " VALUES(1, 'active', ?)",
+                    (ts,),
+                )
+        else:
+            new_rid = prev_rid + 1
+            # 仅按主键封存旧轮：不扫描旧会话/计划页/启动日志
+            conn.execute(
+                "UPDATE rounds SET status='sealed', sealed_at=? WHERE round_id=?",
+                (ts, prev_rid),
+            )
+            conn.execute(
+                "INSERT INTO rounds(round_id, status, created_at) VALUES(?, 'active', ?)",
+                (new_rid, ts),
+            )
+
         conn.execute(
-            "INSERT INTO partitions(slot, data, updated_at) VALUES(?,?,?)",
-            ("A", image_a, ts),
+            "INSERT INTO partitions(round_id, slot, data, updated_at)"
+            " VALUES(?,?,?,?)",
+            (new_rid, "A", image_a, ts),
         )
         conn.execute(
-            "INSERT INTO partitions(slot, data, updated_at) VALUES(?,?,?)",
-            ("B", image_b, ts),
+            "INSERT INTO partitions(round_id, slot, data, updated_at)"
+            " VALUES(?,?,?,?)",
+            (new_rid, "B", image_b, ts),
         )
         set_meta(conn, "initialized", "1")
+        set_meta(conn, "current_round_id", str(new_rid))
         set_meta(conn, "confirmed_slot", "A")
         set_meta(conn, "boot_phase", "normal")
         set_meta(conn, "trial_slot", None)
@@ -322,10 +495,14 @@ def initialize(req: InitRequest) -> dict:
         }
         event_id = add_boot_event(
             conn,
+            round_id=new_rid,
             event_type="init",
             selected_slot="A",
             boot_role="confirmed",
-            reason="初始化 A/B 两区，默认从 A 区启动",
+            reason=(
+                "初始化新一轮 A/B 两区，默认从 A 区启动"
+                + (f"；旧轮 {prev_rid} 已封存，待后台分批回收" if prev_rid else "")
+            ),
             summary={
                 "selected_slot": "A",
                 **fw.image_summary(image_a),
@@ -333,12 +510,24 @@ def initialize(req: InitRequest) -> dict:
             },
         )
         state = boot_state(conn)
+        reclaim_status = gc.full_status(conn)
+
+    # 事务提交后再唤醒回收线程（绝不阻塞初始化响应）
+    kick_reclaim()
 
     return {
-        "message": "initialized; A is the confirmed boot slot",
+        "message": "new round initialized; A is the confirmed boot slot",
+        "round_id": new_rid,
+        "previous_round_id": prev_rid,
         "event_id": event_id,
         "boot_state": state,
         "partitions": summaries,
+        "reclaim": {
+            "paused": reclaim_status["paused"],
+            "pending_rounds": reclaim_status["pending_rounds"],
+            "pending_rows_total": reclaim_status["pending_rows_total"],
+            "note": "旧轮回收在后台分批进行，不影响本轮传写/确认/查询",
+        },
     }
 
 
@@ -346,12 +535,16 @@ def initialize(req: InitRequest) -> dict:
 def list_partitions(include_hex: bool = False) -> dict:
     with store.tx() as conn:
         require_initialized(conn)
-        rows = conn.execute("SELECT * FROM partitions ORDER BY slot").fetchall()
+        rid = current_round_id(conn)
+        rows = conn.execute(
+            "SELECT * FROM partitions WHERE round_id=? ORDER BY slot", (rid,)
+        ).fetchall()
         out = []
         for r in rows:
             data = bytes(r["data"])
             item = {
                 "slot": r["slot"],
+                "round_id": r["round_id"],
                 "updated_at": r["updated_at"],
                 **fw.image_summary(data),
             }
@@ -368,12 +561,16 @@ def get_partition(slot: str, include_hex: bool = False) -> dict:
         raise HTTPException(status_code=404, detail={"code": "UNKNOWN_SLOT"})
     with store.tx() as conn:
         require_initialized(conn)
-        r = conn.execute("SELECT * FROM partitions WHERE slot=?", (slot,)).fetchone()
+        rid = current_round_id(conn)
+        r = conn.execute(
+            "SELECT * FROM partitions WHERE round_id=? AND slot=?", (rid, slot)
+        ).fetchone()
         if r is None:  # pragma: no cover
             raise HTTPException(status_code=404, detail={"code": "SLOT_EMPTY"})
         data = bytes(r["data"])
         out = {
             "slot": slot,
+            "round_id": rid,
             "updated_at": r["updated_at"],
             **fw.image_summary(data),
         }
@@ -383,7 +580,7 @@ def get_partition(slot: str, include_hex: bool = False) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# 安装规划 / 受理
+# 安装规划 / 受理（只认当前轮）
 # --------------------------------------------------------------------------- #
 
 @app.post("/api/installs/plan", status_code=201, tags=["install"])
@@ -398,6 +595,7 @@ def create_plan(req: PlanRequest) -> dict:
 
     with OPS_LOCK, store.tx() as conn:
         require_initialized(conn)
+        rid = current_round_id(conn)
         state = boot_state(conn)
         if state["active_session_id"] and state["active_session_status"] in (
             "installing",
@@ -416,10 +614,12 @@ def create_plan(req: PlanRequest) -> dict:
         confirmed = state["confirmed_slot"]
         target_slot = other_slot(confirmed)
         base_row = conn.execute(
-            "SELECT data FROM partitions WHERE slot=?", (confirmed,)
+            "SELECT data FROM partitions WHERE round_id=? AND slot=?",
+            (rid, confirmed),
         ).fetchone()
         target_row = conn.execute(
-            "SELECT data FROM partitions WHERE slot=?", (target_slot,)
+            "SELECT data FROM partitions WHERE round_id=? AND slot=?",
+            (rid, target_slot),
         ).fetchone()
         base_image = bytes(base_row["data"])
         standby_image = bytes(target_row["data"])
@@ -459,12 +659,14 @@ def create_plan(req: PlanRequest) -> dict:
         sid = "inst_" + uuid.uuid4().hex[:12]
         ts = now_iso()
         conn.execute(
-            "INSERT INTO sessions(id, target_slot, base_slot, page_size, page_count,"
-            " target_sha256, target_blob, max_transfer_bytes, max_base_reads, status,"
-            " total_transfer_bytes, total_base_reads, created_at, updated_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?, 'installing', ?,?,?,?)",
+            "INSERT INTO sessions(id, round_id, target_slot, base_slot, page_size,"
+            " page_count, target_sha256, target_blob, max_transfer_bytes,"
+            " max_base_reads, status, total_transfer_bytes, total_base_reads,"
+            " created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,'installing',?,?,?,?)",
             (
                 sid,
+                rid,
                 target_slot,
                 confirmed,
                 fw.PAGE_SIZE,
@@ -511,6 +713,7 @@ def create_plan(req: PlanRequest) -> dict:
         srow = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
         result = {
             "accepted": True,
+            "round_id": rid,
             "selection_rule": "满足两项上限的组合中取累计传输字节最少，并列取基页读取更少",
             "feasible_combinations": combo.feasible_count,
             "verification": verification,
@@ -587,7 +790,8 @@ def step_install(session_id: str, req: Optional[StepRequest] = None) -> dict:
 
         idx = row["idx"]
         part = conn.execute(
-            "SELECT data FROM partitions WHERE slot=?", (s["target_slot"],)
+            "SELECT data FROM partitions WHERE round_id=? AND slot=?",
+            (s["round_id"], s["target_slot"]),
         ).fetchone()
         buf = bytearray(bytes(part["data"]))
         payload = bytes(row["payload"]) if row["payload"] is not None else b""
@@ -598,7 +802,8 @@ def step_install(session_id: str, req: Optional[StepRequest] = None) -> dict:
         elif row["method"] == "xor_zlib":
             step_reads = 1
             base_row = conn.execute(
-                "SELECT data FROM partitions WHERE slot=?", (s["base_slot"],)
+                "SELECT data FROM partitions WHERE round_id=? AND slot=?",
+                (s["round_id"], s["base_slot"]),
             ).fetchone()
             base_page = fw.page_of(bytes(base_row["data"]), idx)
             try:
@@ -619,8 +824,8 @@ def step_install(session_id: str, req: Optional[StepRequest] = None) -> dict:
         start = idx * fw.PAGE_SIZE
         buf[start : start + fw.PAGE_SIZE] = restored
         conn.execute(
-            "UPDATE partitions SET data=?, updated_at=? WHERE slot=?",
-            (bytes(buf), now_iso(), s["target_slot"]),
+            "UPDATE partitions SET data=?, updated_at=? WHERE round_id=? AND slot=?",
+            (bytes(buf), now_iso(), s["round_id"], s["target_slot"]),
         )
         restored12 = fw.sha256_hex(restored)[:12]
         conn.execute(
@@ -648,6 +853,7 @@ def step_install(session_id: str, req: Optional[StepRequest] = None) -> dict:
         result = {
             "step": {
                 "session_id": sid,
+                "round_id": s["round_id"],
                 "page_index": idx,
                 "method": row["method"],
                 "transferred_bytes_this_step": row["payload_len"],
@@ -720,7 +926,7 @@ def cancel_install(session_id: str) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# 模拟启动 / 确认
+# 模拟启动 / 确认（事件只写当前轮，查询只返回当前轮）
 # --------------------------------------------------------------------------- #
 
 @app.get("/api/boot/state", tags=["boot"])
@@ -736,6 +942,7 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
     req = req or RebootRequest()
     with OPS_LOCK, store.tx() as conn:
         require_initialized(conn)
+        rid = current_round_id(conn)
         state = boot_state(conn)
         confirmed = state["confirmed_slot"]
         phase = state["boot_phase"]
@@ -767,7 +974,8 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
 
         elif active_id and active_status == "verified":
             s = conn.execute(
-                "SELECT target_slot FROM sessions WHERE id=?", (active_id,)
+                "SELECT target_slot FROM sessions WHERE id=? AND round_id=?",
+                (active_id, rid),
             ).fetchone()
             selected_slot = s["target_slot"]
             role = "trial"
@@ -795,7 +1003,8 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
             reason = "常规启动已确认区"
 
         part = conn.execute(
-            "SELECT data FROM partitions WHERE slot=?", (selected_slot,)
+            "SELECT data FROM partitions WHERE round_id=? AND slot=?",
+            (rid, selected_slot),
         ).fetchone()
         if part is None:  # pragma: no cover
             raise HTTPException(status_code=500, detail={"code": "SLOT_MISSING"})
@@ -803,6 +1012,7 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
         summary = fw.image_summary(data)
         event_id = add_boot_event(
             conn,
+            round_id=rid,
             event_type="boot",
             selected_slot=selected_slot,
             boot_role=role,
@@ -811,6 +1021,7 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
         )
         result = {
             "event_id": event_id,
+            "round_id": rid,
             "at": now_iso(),
             "selected_slot": selected_slot,
             "role": role,
@@ -828,6 +1039,7 @@ def confirm_trial() -> dict:
     """确认当前试启动区为新的默认启动区（仅此入口修改 confirmed_slot）。"""
     with OPS_LOCK, store.tx() as conn:
         require_initialized(conn)
+        rid = current_round_id(conn)
         state = boot_state(conn)
         if state["boot_phase"] != "trial" or not state["trial_slot"]:
             raise HTTPException(
@@ -851,11 +1063,13 @@ def confirm_trial() -> dict:
         set_meta(conn, "active_session_id", None)
 
         part = conn.execute(
-            "SELECT data FROM partitions WHERE slot=?", (trial_slot,)
+            "SELECT data FROM partitions WHERE round_id=? AND slot=?",
+            (rid, trial_slot),
         ).fetchone()
         summary = fw.image_summary(bytes(part["data"]))
         event_id = add_boot_event(
             conn,
+            round_id=rid,
             event_type="confirm",
             selected_slot=trial_slot,
             boot_role="confirmed",
@@ -864,6 +1078,7 @@ def confirm_trial() -> dict:
         )
         return {
             "confirmed_slot": trial_slot,
+            "round_id": rid,
             "event_id": event_id,
             "summary": summary,
             "boot_state": boot_state(conn),
@@ -872,17 +1087,21 @@ def confirm_trial() -> dict:
 
 @app.get("/api/boot/logs", tags=["boot"])
 def boot_logs(limit: int = 50) -> dict:
+    """只返回当前轮的启动事件链；旧轮日志随回收分批删除。"""
     limit = max(1, min(limit, 500))
     with store.tx() as conn:
         require_initialized(conn)
+        rid = current_round_id(conn)
         rows = conn.execute(
-            "SELECT * FROM boot_events ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT * FROM boot_events WHERE round_id=? ORDER BY id DESC LIMIT ?",
+            (rid, limit),
         ).fetchall()
         events = []
         for r in rows:
             events.append(
                 {
                     "id": r["id"],
+                    "round_id": r["round_id"],
                     "at": r["at"],
                     "event_type": r["event_type"],
                     "selected_slot": r["selected_slot"],
@@ -891,11 +1110,51 @@ def boot_logs(limit: int = 50) -> dict:
                     "summary": json.loads(r["summary_json"]),
                 }
             )
-        return {"events": events, "boot_state": boot_state(conn)}
+        return {"events": events, "round_id": rid, "boot_state": boot_state(conn)}
 
 
 # --------------------------------------------------------------------------- #
-# /docs 辅助：生成可直接提交的演示目标
+# 旧轮回收：暂停 / 继续 / 手动一批 / 状态
+# --------------------------------------------------------------------------- #
+
+@app.get("/api/admin/reclaim/status", tags=["reclaim"])
+def reclaim_status() -> dict:
+    """回收总览：暂停态、每批上限、累计实访问条数、待回收轮次与行数、freelist。"""
+    with store.tx() as conn:
+        status = gc.full_status(conn)
+        status["current_round_id"] = current_round_id(conn)
+        return status
+
+
+@app.post("/api/admin/reclaim/pause", tags=["reclaim"])
+def reclaim_pause() -> dict:
+    """暂停后台回收；暂停期间传写、试启动、再次初始化全部照常。"""
+    with OPS_LOCK, store.tx() as conn:
+        gc.set_paused(conn, True)
+        return {"paused": True, "reclaim": gc.full_status(conn)}
+
+
+@app.post("/api/admin/reclaim/resume", tags=["reclaim"])
+def reclaim_resume() -> dict:
+    """继续后台回收，并立即唤醒工作线程接续下一批。"""
+    with OPS_LOCK, store.tx() as conn:
+        gc.set_paused(conn, False)
+        status = gc.full_status(conn)
+    kick_reclaim()
+    return {"paused": False, "reclaim": status}
+
+
+@app.post("/api/admin/reclaim/run-batch", tags=["reclaim"])
+def reclaim_run_batch() -> dict:
+    """同步执行一批回收（忽略暂停态），仍严格遵守每批 128 次逐条访问上限。"""
+    with OPS_LOCK, store.tx() as conn:
+        batch = gc.run_batch(conn, force=True)
+        batch["reclaim"] = gc.full_status(conn)
+        return batch
+
+
+# --------------------------------------------------------------------------- #
+# /docs 辅助：生成可直接提交的演示目标（基于当前轮分区）
 # --------------------------------------------------------------------------- #
 
 @app.get("/demo/plan-request", tags=["demo"])
@@ -903,17 +1162,24 @@ def demo_plan_request(
     max_transfer_bytes: Optional[int] = None,
     max_base_reads: Optional[int] = None,
 ) -> dict:
-    """基于当前分区构造一个能体现 same/raw/xor 三种页的目标，并给出受理参数。"""
+    """基于当前轮分区构造一个能体现 same/raw/xor 三种页的目标，并给出受理参数。"""
     with OPS_LOCK, store.tx() as conn:
         require_initialized(conn)
+        rid = current_round_id(conn)
         state = boot_state(conn)
         confirmed = state["confirmed_slot"]
         standby = other_slot(confirmed)
         base_img = bytes(
-            conn.execute("SELECT data FROM partitions WHERE slot=?", (confirmed,)).fetchone()["data"]
+            conn.execute(
+                "SELECT data FROM partitions WHERE round_id=? AND slot=?",
+                (rid, confirmed),
+            ).fetchone()["data"]
         )
         standby_img = bytes(
-            conn.execute("SELECT data FROM partitions WHERE slot=?", (standby,)).fetchone()["data"]
+            conn.execute(
+                "SELECT data FROM partitions WHERE round_id=? AND slot=?",
+                (rid, standby),
+            ).fetchone()["data"]
         )
 
         n = len(base_img) // fw.PAGE_SIZE
@@ -956,6 +1222,7 @@ def demo_plan_request(
         }
         return {
             "hint": "把 request_body 贴到 POST /api/installs/plan；默认上限取无约束最优组合的总代价，必然受理",
+            "round_id": rid,
             "request_body": body,
             "target_sha256": fw.sha256_hex(target_b),
             "preview_optimal_totals": {
