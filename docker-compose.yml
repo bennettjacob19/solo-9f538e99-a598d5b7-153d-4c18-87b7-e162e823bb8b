@@ -1,0 +1,16 @@
+services:
+  gateway-drill:
+    build: .
+    image: gateway-ab-drill:latest
+    container_name: gateway-ab-drill
+    ports:
+      - "8000:8000"
+    environment:
+      # 容器内 SQLite 路径，落在命名卷上，重启/重建容器进度不丢
+      DB_PATH: /data/gateway.db
+    volumes:
+      - gateway-data:/data
+    restart: unless-stopped
+
+volumes:
+  gateway-data:
